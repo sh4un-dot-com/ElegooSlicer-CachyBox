@@ -1,4 +1,8 @@
-#!/usr/bin/fish
+#!/usr/bin/env fish
+
+if test (uname -s) = FreeBSD
+    exec /bin/sh (dirname (status filename))/freebsd/install.sh $argv
+end
 
 set blue (set_color blue); set green (set_color green); set red (set_color red); set yellow (set_color yellow); set normal (set_color normal)
 
@@ -10,7 +14,7 @@ set APP_LAUNCHER "/usr/local/bin/$APP_ID"
 set APP_DESKTOP "$APP_ID.desktop"
 
 echo -e "$blue--------------------------------------------------------"
-echo -e "$APP_NAME Installer for CachyOS"
+echo -e "$APP_NAME Installer for Linux"
 echo -e "--------------------------------------------------------$normal"
 
 # --- CLI options & logging ---
@@ -237,9 +241,8 @@ function preflight
             log WARN "Command $cmd not found"
         end
     end
-    if not ping -c1 github.com >/dev/null 2>&1
-        log WARN "Network appears unreachable"
-        echo "WARNING: network check failed"
+    if type -q curl; and not curl -fsSI --max-time 10 https://github.com/ >/dev/null 2>&1
+        log WARN "An HTTPS request to GitHub failed."
     end
     if type -q nvidia-smi
         if nvidia-smi >/dev/null 2>&1
@@ -268,6 +271,43 @@ if test "$PRECHECK" = "true"
     exit 0
 end
 
+# Install host tools before resolving the release or building a local image.
+set missing_host_deps
+for host_dep in distrobox podman curl
+    if not type -q $host_dep
+        set -a missing_host_deps $host_dep
+    end
+end
+if not type -q lspci
+    set -a missing_host_deps pciutils
+end
+
+if test (count $missing_host_deps) -gt 0
+    if test "$DRY_RUN" = "true"
+        log INFO "DRY RUN: would install missing host dependencies: $missing_host_deps"
+    else
+        if type -q pacman
+            sudo pacman -S --needed --noconfirm $missing_host_deps 2>&1 | tee -a $LOG_FILE
+        else if type -q apt-get
+            sudo apt-get update 2>&1 | tee -a $LOG_FILE
+            if test $pipestatus[1] -ne 0
+                log ERROR "Failed to update APT metadata. See $LOG_FILE for details."
+                exit 1
+            end
+            sudo apt-get install -y $missing_host_deps 2>&1 | tee -a $LOG_FILE
+        else if type -q dnf
+            sudo dnf install -y $missing_host_deps 2>&1 | tee -a $LOG_FILE
+        else
+            log ERROR "Install these host dependencies manually: $missing_host_deps"
+            exit 1
+        end
+        if test $pipestatus[1] -ne 0
+            log ERROR "Failed to install host dependencies. See $LOG_FILE for details."
+            exit 1
+        end
+    end
+end
+
 resolve_latest_elegoo_url
 
 # --- GPU Selection ---
@@ -281,7 +321,7 @@ else
 end
 set detected_gpu "none"
 if type -q nvidia-smi; if nvidia-smi > /dev/null 2>&1; set detected_gpu "nvidia"; end; end
-if test "$detected_gpu" = "none"
+if test "$detected_gpu" = "none"; and type -q lspci
     if lspci | grep -Ei "VGA|3D" | grep -iq "AMD"; set detected_gpu "amd"
     else if lspci | grep -Ei "VGA|3D" | grep -iq "Intel"; set detected_gpu "intel"; end
 end
@@ -380,20 +420,20 @@ else
 end
 
 # --- Image Preparation ---
-set image_name "ubuntu:24.04"
+set image_name "docker.io/library/ubuntu:24.04"
 if test "$img_choice" = "2"
     if test -f "$c_file"
+        set image_name "localhost/elegoo-custom-$g_type:latest"
         log INFO "Building local image from $c_file"
         if test "$DRY_RUN" = "true"
-            log INFO "DRY RUN: would run podman build -t elegoo-custom-$g_type -f $c_file ."
+            log INFO "DRY RUN: would run podman build -t $image_name -f $c_file ."
         else
-            podman build -t "elegoo-custom-$g_type" -f "$c_file" . 2>&1 | tee -a $LOG_FILE
+            podman build -t "$image_name" -f "$c_file" . 2>&1 | tee -a $LOG_FILE
             if test $pipestatus[1] -ne 0
                 log ERROR "Image build failed. See $LOG_FILE for details"
                 exit 1
             end
         end
-        set image_name "elegoo-custom-$g_type"
     else
         echo -e "$red""Warning: $c_file not found, using standard image.""$normal"
     end
@@ -406,53 +446,13 @@ echo -e "\nStarting installation — streaming output to console and log: $LOG_F
 # --- Step 3: Installation Loop with DNS Retry ---
 set use_custom_dns false; set install_success false
 while test "$install_success" = false
-    if distrobox list | grep -q "$CONTAINER_NAME"; distrobox rm -f "$CONTAINER_NAME"; end
+    if test "$DRY_RUN" = "false"; and distrobox list | grep -q "$CONTAINER_NAME"
+        distrobox rm -f "$CONTAINER_NAME"
+    end
     set current_add_flags "$add_flags"
     if test "$use_custom_dns" = true
         echo -e "$yellow""DNS issues detected. Retrying with explicit DNS...""$normal"
         set current_add_flags "$current_add_flags --dns 1.1.1.1 --dns 8.8.8.8"
-    end
-
-    set missing_host_deps
-    for host_dep in distrobox podman
-        if not type -q $host_dep
-            set -a missing_host_deps $host_dep
-        end
-    end
-
-    if test (count $missing_host_deps) -eq 0
-        log INFO "Host dependencies already present: distrobox, podman"
-    else if test "$DRY_RUN" = "true"
-        log INFO "DRY RUN: would install missing host dependencies via system package manager: $missing_host_deps"
-    else
-        log INFO "Installing missing host dependencies: $missing_host_deps"
-        if type -q pacman
-            sudo pacman -S --needed --noconfirm $missing_host_deps 2>&1 | tee -a $LOG_FILE
-            if test $pipestatus[1] -ne 0
-                log ERROR "Failed to install host dependencies. See $LOG_FILE for details"
-                exit 1
-            end
-        else if type -q apt
-            sudo apt update 2>&1 | tee -a $LOG_FILE
-            if test $pipestatus[1] -ne 0
-                log ERROR "Failed to update apt metadata. See $LOG_FILE for details"
-                exit 1
-            end
-            sudo apt install -y $missing_host_deps 2>&1 | tee -a $LOG_FILE
-            if test $pipestatus[1] -ne 0
-                log ERROR "Failed to install host dependencies. See $LOG_FILE for details"
-                exit 1
-            end
-        else if type -q dnf
-            sudo dnf install -y $missing_host_deps 2>&1 | tee -a $LOG_FILE
-            if test $pipestatus[1] -ne 0
-                log ERROR "Failed to install host dependencies. See $LOG_FILE for details"
-                exit 1
-            end
-        else
-            log ERROR "Unknown package manager. Please install these dependencies manually: $missing_host_deps"
-            exit 1
-        end
     end
 
     build_distrobox_create_cmd "$image_name" "$gpu_flags" "$current_add_flags"
@@ -470,7 +470,7 @@ while test "$install_success" = false
     if test "$DRY_RUN" = "true"
         log INFO "DRY RUN: would enter container and run apt update/install and download $APP_NAME AppImage"
     else
-        set install_cmd "set -euo pipefail; echo 'Running: apt update'; sudo apt update; echo 'Running: apt install'; sudo apt install -y curl ca-certificates lsb-release locales libfuse2* sudo libgl1 libglx-mesa0 libegl1 libgl1-mesa-dri libopengl0 libsm6 libice6 libmspack0t64 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libwayland-server0; sudo locale-gen en_US.UTF-8; echo 'Downloading $APP_NAME AppImage'; tmp_app=\$(mktemp); curl --fail -L --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar $ELEGOO_URL -o \"\$tmp_app\"; chmod +x \"\$tmp_app\"; echo 'Installing desktop metadata from the AppImage'; extract_dir=\$(mktemp -d); cd \"\$extract_dir\"; \"\$tmp_app\" --appimage-extract >/dev/null; sudo rm -rf $APP_RUNTIME_DIR; sudo mkdir -p $APP_RUNTIME_DIR; sudo cp -a squashfs-root/. $APP_RUNTIME_DIR/; printf '#!/bin/sh\\nexec %s/AppRun \"\$@\"\\n' $APP_RUNTIME_DIR | sudo tee $APP_LAUNCHER >/dev/null; sudo chmod 0755 $APP_LAUNCHER; desktop_src=\$(find squashfs-root -name '*.desktop' | sort | head -n 1); [ -n \"\$desktop_src\" ] || { echo 'AppImage desktop file not found'; exit 1; }; icon_name=\$(awk -F= '/^Icon=/{print \$2; exit}' \"\$desktop_src\"); if [ -n \"\$icon_name\" ]; then icon_src=\$(find squashfs-root \( -path \"*/\$icon_name.png\" -o -path \"*/\$icon_name.svg\" -o -path \"*/\$icon_name.xpm\" -o -name \"\$icon_name.png\" -o -name \"\$icon_name.svg\" -o -name \"\$icon_name.xpm\" \) | sort | head -n 1); else icon_src=\$(find squashfs-root \( -iname '*ElegooSlicer*.png' -o -iname '*elegoo*.png' -o -iname '*ElegooSlicer*.svg' -o -iname '*elegoo*.svg' \) | sort | head -n 1); fi; sudo install -Dm 0644 \"\$desktop_src\" /usr/share/applications/$APP_DESKTOP; sudo sed -i 's|^Exec=.*|Exec=$APP_LAUNCHER %F|' /usr/share/applications/$APP_DESKTOP; if grep -q '^TryExec=' /usr/share/applications/$APP_DESKTOP; then sudo sed -i 's|^TryExec=.*|TryExec=$APP_LAUNCHER|' /usr/share/applications/$APP_DESKTOP; else echo 'TryExec=$APP_LAUNCHER' | sudo tee -a /usr/share/applications/$APP_DESKTOP >/dev/null; fi; if [ -n \"\$icon_src\" ]; then icon_ext=\${icon_src##*.}; sudo install -Dm 0644 \"\$icon_src\" /usr/share/icons/hicolor/192x192/apps/$APP_ID.\$icon_ext; sudo sed -i 's|^Icon=.*|Icon=$APP_ID|' /usr/share/applications/$APP_DESKTOP; fi; if [ -f /run/host/usr/share/cachyos-fish-config/cachyos-config.fish ]; then sudo mkdir -p /usr/share/cachyos-fish-config; sudo ln -sfn /run/host/usr/share/cachyos-fish-config/cachyos-config.fish /usr/share/cachyos-fish-config/cachyos-config.fish; if [ -d /run/host/usr/share/cachyos-fish-config/conf.d ]; then sudo ln -sfn /run/host/usr/share/cachyos-fish-config/conf.d /usr/share/cachyos-fish-config/conf.d; fi; fi; cd /; rm -rf \"\$extract_dir\"; rm -f \"\$tmp_app\""
+        set install_cmd "set -euo pipefail; echo 'Running: apt update'; sudo apt update; echo 'Running: apt install'; sudo apt install -y curl ca-certificates lsb-release locales libfuse2t64 sudo libgl1 libglx-mesa0 libegl1 libgl1-mesa-dri libglu1-mesa libopengl0 libsm6 libice6 libmspack0t64 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-x librsvg2-common libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libwayland-server0; sudo locale-gen en_US.UTF-8; echo 'Downloading $APP_NAME AppImage'; tmp_app=\$(mktemp); curl --fail -L --retry 5 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar $ELEGOO_URL -o \"\$tmp_app\"; chmod +x \"\$tmp_app\"; echo 'Installing desktop metadata from the AppImage'; extract_dir=\$(mktemp -d); cd \"\$extract_dir\"; \"\$tmp_app\" --appimage-extract >/dev/null; sudo rm -rf $APP_RUNTIME_DIR; sudo mkdir -p $APP_RUNTIME_DIR; sudo cp -a squashfs-root/. $APP_RUNTIME_DIR/; printf '#!/bin/sh\\nif [ ! -r \"\${SSL_CERT_FILE:-}\" ]; then\\n    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\\nfi\\nexec %s/AppRun \"\$@\"\\n' $APP_RUNTIME_DIR | sudo tee $APP_LAUNCHER >/dev/null; sudo chmod 0755 $APP_LAUNCHER; desktop_src=\$(find squashfs-root -name '*.desktop' | sort | head -n 1); [ -n \"\$desktop_src\" ] || { echo 'AppImage desktop file not found'; exit 1; }; icon_name=\$(awk -F= '/^Icon=/{print \$2; exit}' \"\$desktop_src\"); if [ -n \"\$icon_name\" ]; then icon_src=\$(find squashfs-root \( -path \"*/\$icon_name.png\" -o -path \"*/\$icon_name.svg\" -o -path \"*/\$icon_name.xpm\" -o -name \"\$icon_name.png\" -o -name \"\$icon_name.svg\" -o -name \"\$icon_name.xpm\" \) | sort | head -n 1); else icon_src=\$(find squashfs-root \( -iname '*ElegooSlicer*.png' -o -iname '*elegoo*.png' -o -iname '*ElegooSlicer*.svg' -o -iname '*elegoo*.svg' \) | sort | head -n 1); fi; sudo install -Dm 0644 \"\$desktop_src\" /usr/share/applications/$APP_DESKTOP; sudo sed -i 's|^Exec=.*|Exec=$APP_LAUNCHER %F|' /usr/share/applications/$APP_DESKTOP; if grep -q '^TryExec=' /usr/share/applications/$APP_DESKTOP; then sudo sed -i 's|^TryExec=.*|TryExec=$APP_LAUNCHER|' /usr/share/applications/$APP_DESKTOP; else echo 'TryExec=$APP_LAUNCHER' | sudo tee -a /usr/share/applications/$APP_DESKTOP >/dev/null; fi; if [ -n \"\$icon_src\" ]; then icon_ext=\${icon_src##*.}; sudo install -Dm 0644 \"\$icon_src\" /usr/share/icons/hicolor/192x192/apps/$APP_ID.\$icon_ext; sudo sed -i 's|^Icon=.*|Icon=$APP_ID|' /usr/share/applications/$APP_DESKTOP; fi; if [ -f /run/host/usr/share/cachyos-fish-config/cachyos-config.fish ]; then sudo mkdir -p /usr/share/cachyos-fish-config; sudo ln -sfn /run/host/usr/share/cachyos-fish-config/cachyos-config.fish /usr/share/cachyos-fish-config/cachyos-config.fish; if [ -d /run/host/usr/share/cachyos-fish-config/conf.d ]; then sudo ln -sfn /run/host/usr/share/cachyos-fish-config/conf.d /usr/share/cachyos-fish-config/conf.d; fi; fi; cd /; rm -rf \"\$extract_dir\"; rm -f \"\$tmp_app\""
         distrobox enter "$CONTAINER_NAME" -- bash -lc "$install_cmd" 2>&1 | tee -a $LOG_FILE
         set install_rc $pipestatus[1]
     end
@@ -493,12 +493,12 @@ end
 # --- Step 4: Export & Auto-Stop ---
 if test "$DRY_RUN" = "true"
     log INFO "DRY RUN: would run distrobox-export --app $APP_ID"
-else
-    distrobox enter "$CONTAINER_NAME" -- distrobox-export --app $APP_ID 2>&1 | tee -a $LOG_FILE
-    if test $pipestatus[1] -ne 0
-        log ERROR "Application export failed. See $LOG_FILE for details"
-        exit 1
-    end
+    exit 0
+end
+distrobox enter "$CONTAINER_NAME" -- distrobox-export --app $APP_ID 2>&1 | tee -a $LOG_FILE
+if test $pipestatus[1] -ne 0
+    log ERROR "Application export failed. See $LOG_FILE for details"
+    exit 1
 end
 set d_files
 if test -d ~/.local/share/applications
@@ -513,7 +513,7 @@ if test (count $d_files) -gt 0
         set exec_cmd (grep '^Exec=' $d_file | head -n 1 | cut -d'=' -f2-)
         if test -n "$exec_cmd"
             if not grep -q "distrobox stop" $d_file
-                sed -i "s|Exec=.*|Exec=sh -c \"$exec_cmd; distrobox stop $CONTAINER_NAME --yes\"|" $d_file
+                sed -i "s|^Exec=.*|Exec=sh -c \"$exec_cmd; distrobox stop $CONTAINER_NAME --yes\"|" $d_file
             end
         end
     end
@@ -522,10 +522,6 @@ if test (count $d_files) -gt 0
     end
     echo -e "$green""Done! Container stops automatically on exit.""$normal"
 else
-    if test "$DRY_RUN" = "true"
-        log INFO "DRY RUN: desktop file would be created at ~/.local/share/applications/*elegoo*.desktop"
-        exit 0
-    end
     echo -e "$red""Export failed. Desktop file not found.""$normal"
     echo "See $LOG_FILE for details"
     exit 1

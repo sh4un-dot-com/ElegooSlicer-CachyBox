@@ -1,4 +1,8 @@
-#!/usr/bin/fish
+#!/usr/bin/env fish
+
+if test (uname -s) = FreeBSD
+    exec /bin/sh (dirname (status filename))/freebsd/install.sh --uninstall $argv
+end
 
 set blue (set_color blue)
 set red (set_color red)
@@ -118,8 +122,9 @@ if test "$DRY_RUN" = "true"
         log INFO "DRY RUN: would refresh desktop database"
     end
 else
-    rm -f ~/.local/share/applications/*elegoo*.desktop
-    rm -f ~/.local/share/applications/*ElegooSlicer*.desktop
+    for desktop_file in ~/.local/share/applications/*elegoo*.desktop ~/.local/share/applications/*ElegooSlicer*.desktop
+        rm -f -- "$desktop_file"
+    end
     rm -f ~/.local/bin/ElegooSlicer
     rm -rf ~/.local/share/elegoo-slicer
     if type -q update-desktop-database

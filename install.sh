@@ -1,4 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
+
+if [ "$(uname -s)" = FreeBSD ]; then
+    exec /bin/sh "$(dirname "$0")/freebsd/install.sh" "$@"
+fi
 
 # --- Configuration & Colors ---
 BLUE='\033[0;34m'
@@ -268,9 +272,8 @@ preflight(){
         fi
     done
     # network check
-    if ! ping -c1 github.com &>/dev/null; then
-        log "WARN" "Network appears unreachable; downloads will fail."
-        echo "WARNING: network check failed"
+    if command -v curl &>/dev/null && ! curl -fsSI --max-time 10 https://github.com/ &>/dev/null; then
+        log "WARN" "An HTTPS request to GitHub failed."
     fi
     if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null && ! has_nvidia_container_support; then
         log "WARN" "Nvidia GPU detected but Podman CDI support is not configured. Install nvidia-container-toolkit and generate a CDI spec before using the Nvidia path."
@@ -307,6 +310,33 @@ if [ "$PRECHECK" = true ]; then
     exit 0
 fi
 
+# Install host tools before resolving the release or building a local image.
+LAST_STEP="host:deps"
+missing_host_deps=()
+for host_dep in distrobox podman curl; do
+    if ! command -v "$host_dep" &>/dev/null; then
+        missing_host_deps+=("$host_dep")
+    fi
+done
+if ! command -v lspci &>/dev/null; then
+    missing_host_deps+=(pciutils)
+fi
+
+if [ ${#missing_host_deps[@]} -gt 0 ]; then
+    if [ "$DRY_RUN" = true ]; then
+        log "INFO" "DRY RUN: would install missing host dependencies: ${missing_host_deps[*]}"
+    elif command -v pacman &>/dev/null; then
+        run_logged sudo pacman -S --needed --noconfirm "${missing_host_deps[@]}" || fail "Failed to install host dependencies. See $LOG_FILE for details."
+    elif command -v apt-get &>/dev/null; then
+        run_logged sudo apt-get update || fail "Failed to update APT metadata. See $LOG_FILE for details."
+        run_logged sudo apt-get install -y "${missing_host_deps[@]}" || fail "Failed to install host dependencies. See $LOG_FILE for details."
+    elif command -v dnf &>/dev/null; then
+        run_logged sudo dnf install -y "${missing_host_deps[@]}" || fail "Failed to install host dependencies. See $LOG_FILE for details."
+    else
+        fail "Install these host dependencies manually: ${missing_host_deps[*]}"
+    fi
+fi
+
 resolve_latest_elegoo_url
 
 
@@ -322,9 +352,9 @@ fi
 detected_gpu="none"
 if command -v nvidia-smi &> /dev/null && nvidia-smi &> /dev/null; then
     detected_gpu="nvidia"
-elif lspci | grep -Ei "VGA|3D" | grep -iq "AMD"; then
+elif command -v lspci &>/dev/null && lspci | grep -Ei "VGA|3D" | grep -iq "AMD"; then
     detected_gpu="amd"
-elif lspci | grep -Ei "VGA|3D" | grep -iq "Intel"; then
+elif command -v lspci &>/dev/null && lspci | grep -Ei "VGA|3D" | grep -iq "Intel"; then
     detected_gpu="intel"
 fi
 
@@ -422,6 +452,18 @@ else
     img_choice=${img_choice:-1}
 fi
 
+IMAGE_NAME="docker.io/library/ubuntu:24.04"
+if [ "$img_choice" = "2" ]; then
+    if [ -f "$CONTAINERFILE" ]; then
+        IMAGE_NAME="localhost/elegoo-custom-$GPU_TYPE:latest"
+        LAST_STEP="image:build"
+        log "INFO" "Building local image from $CONTAINERFILE"
+        run_logged podman build -t "$IMAGE_NAME" -f "$CONTAINERFILE" . || fail "Image build failed. See $LOG_FILE for details."
+    else
+        log "WARN" "$CONTAINERFILE not found, using standard image."
+    fi
+fi
+
 # Inform user what's next and where logs will go
 LAST_STEP="start"
 log "INFO" "Starting installation loop. Output will stream to console and $LOG_FILE"
@@ -433,7 +475,7 @@ USE_DNS=false
 
 while [ "$SUCCESS" = false ]; do
     # Cleanup old container if exists
-    if distrobox list | grep -q "$CONTAINER_NAME"; then
+    if [ "$DRY_RUN" = false ] && distrobox list | grep -q "$CONTAINER_NAME"; then
         distrobox rm -f "$CONTAINER_NAME"
     fi
 
@@ -441,49 +483,6 @@ while [ "$SUCCESS" = false ]; do
     if [ "$USE_DNS" = true ]; then
         echo -e "${YELLOW}DNS/Network issues detected. Re-creating container with explicit DNS (1.1.1.1)...${NC}"
         CURRENT_ADD_FLAGS="$CURRENT_ADD_FLAGS --dns 1.1.1.1 --dns 8.8.8.8"
-    fi
-
-    # Host Dependencies
-    LAST_STEP="host:deps"
-    missing_host_deps=()
-    for host_dep in distrobox podman; do
-        if ! command -v "$host_dep" &>/dev/null; then
-            missing_host_deps+=("$host_dep")
-        fi
-    done
-
-    if [ ${#missing_host_deps[@]} -eq 0 ]; then
-        log "INFO" "Host dependencies already present: distrobox, podman"
-    elif [ "$DRY_RUN" = true ]; then
-        log "INFO" "DRY RUN: would install missing host dependencies via system package manager: ${missing_host_deps[*]}"
-    else
-        log "INFO" "Installing missing host dependencies: ${missing_host_deps[*]}"
-        if command -v pacman &> /dev/null; then
-            run_logged sudo pacman -S --needed --noconfirm "${missing_host_deps[@]}" || fail "Failed to install host dependencies. See $LOG_FILE for details."
-        elif command -v apt &> /dev/null; then
-            run_logged sudo apt update || fail "Failed to update apt metadata. See $LOG_FILE for details."
-            run_logged sudo apt install -y "${missing_host_deps[@]}" || fail "Failed to install host dependencies. See $LOG_FILE for details."
-        elif command -v dnf &> /dev/null; then
-            run_logged sudo dnf install -y "${missing_host_deps[@]}" || fail "Failed to install host dependencies. See $LOG_FILE for details."
-        else
-            fail "Unknown package manager. Please install these dependencies manually: ${missing_host_deps[*]}"
-        fi
-    fi
-
-    # Image Preparation
-    IMAGE_NAME="ubuntu:24.04"
-    if [ "$img_choice" == "2" ]; then
-        if [ -f "$CONTAINERFILE" ]; then
-            log "INFO" "Building local image from $CONTAINERFILE"
-            if [ "$DRY_RUN" = true ]; then
-                log "INFO" "DRY RUN: would run podman build -t elegoo-custom-$GPU_TYPE -f $CONTAINERFILE ."
-            else
-                run_logged podman build -t "elegoo-custom-$GPU_TYPE" -f "$CONTAINERFILE" . || fail "Image build failed. See $LOG_FILE for details."
-            fi
-            IMAGE_NAME="elegoo-custom-$GPU_TYPE"
-        else
-            echo -e "${RED}Warning: $CONTAINERFILE not found, using standard image.${NC}"
-        fi
     fi
 
     echo -e "${BLUE}Creating Distrobox container...${NC}"
@@ -505,7 +504,7 @@ while [ "$SUCCESS" = false ]; do
     echo 'Running: apt update'
     sudo apt update
     echo 'Running: apt install (this will stream progress)'
-    sudo apt install -y curl ca-certificates lsb-release locales libfuse2* sudo libgl1 libglx-mesa0 libegl1 libgl1-mesa-dri libopengl0 libsm6 libice6 libmspack0t64 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libwayland-server0
+    sudo apt install -y curl ca-certificates lsb-release locales libfuse2t64 sudo libgl1 libglx-mesa0 libegl1 libgl1-mesa-dri libglu1-mesa libopengl0 libsm6 libice6 libmspack0t64 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-x librsvg2-common libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libwayland-server0
     echo 'Generating locales'
     sudo locale-gen en_US.UTF-8
     echo 'Downloading $APP_NAME AppImage (with retries)'
@@ -520,7 +519,7 @@ while [ "$SUCCESS" = false ]; do
     sudo rm -rf "$APP_RUNTIME_DIR"
     sudo mkdir -p "$APP_RUNTIME_DIR"
     sudo cp -a squashfs-root/. "$APP_RUNTIME_DIR/"
-    printf '#!/bin/sh\nexec %s/AppRun "\$@"\n' "$APP_RUNTIME_DIR" | sudo tee "$APP_LAUNCHER" >/dev/null
+    printf '#!/bin/sh\nif [ ! -r "\${SSL_CERT_FILE:-}" ]; then\n    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\nfi\nexec %s/AppRun "\$@"\n' "$APP_RUNTIME_DIR" | sudo tee "$APP_LAUNCHER" >/dev/null
     sudo chmod 0755 "$APP_LAUNCHER"
     desktop_src=\$(find squashfs-root -name '*.desktop' | sort | head -n 1)
     [ -n "\$desktop_src" ] || { echo 'AppImage desktop file not found'; exit 1; }
@@ -580,9 +579,9 @@ LAST_STEP="export:app"
 log "INFO" "Exporting application"
 if [ "$DRY_RUN" = true ]; then
     log "INFO" "DRY RUN: would run distrobox-export for $APP_ID"
-else
-    run_logged distrobox enter "$CONTAINER_NAME" -- distrobox-export --app "$APP_ID" || fail "Application export failed. See $LOG_FILE for details."
+    exit 0
 fi
+run_logged distrobox enter "$CONTAINER_NAME" -- distrobox-export --app "$APP_ID" || fail "Application export failed. See $LOG_FILE for details."
 
 D_FILES=()
 if [ -d "$HOME/.local/share/applications" ]; then
@@ -603,7 +602,7 @@ if [ ${#D_FILES[@]} -gt 0 ]; then
 
         OLD_EXEC=$(grep '^Exec=' "$D_FILE" | head -n 1 | cut -d'=' -f2-)
         if [ -n "$OLD_EXEC" ] && ! grep -q "distrobox stop" "$D_FILE"; then
-            sed -i "s|Exec=.*|Exec=sh -c \"$OLD_EXEC; distrobox stop $CONTAINER_NAME --yes\"|" "$D_FILE"
+            sed -i "s|^Exec=.*|Exec=sh -c \"$OLD_EXEC; distrobox stop $CONTAINER_NAME --yes\"|" "$D_FILE"
         fi
     done
 
@@ -611,10 +610,6 @@ if [ ${#D_FILES[@]} -gt 0 ]; then
     echo -e "${GREEN}Installation successful!${NC}"
     echo -e "You can now find '$APP_NAME' in your app menu."
 else
-    if [ "$DRY_RUN" = true ]; then
-        log "INFO" "DRY RUN: desktop file would be created at ~/.local/share/applications/*elegoo*.desktop"
-        exit 0
-    fi
     echo -e "${RED}Export failed. Desktop file not found.${NC}"
     echo "See $LOG_FILE for details"
     exit 1
